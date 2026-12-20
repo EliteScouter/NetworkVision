@@ -30,6 +30,7 @@ from ..models import DhcpClient
 from ..security_parsers import parse_dhcp, valid_ip
 from .alerts import Condition
 from .alerts import engine as alerts
+from .dbwriter import writer
 
 log = logging.getLogger("networkvision.dhcp")
 
@@ -37,7 +38,7 @@ STATEFUL_PREFIXES = ("dhcp:ipconflict:", "dhcp:macips:", "dhcp:duphost:", "dhcp:
 INACTIVE_STATES = {"expired", "free", "released", "abandoned", "backup", "reset", "declined", "reserved"}
 GENERIC_HOSTNAMES = {"", "*", "-", "localhost", "unknown", "android", "iphone", "ipad", "espressif", "esp", "none",
                      "(null)", "null", "client", "device", "host"}
-PERSIST_EVERY = 300  # seconds between last_seen writes for an unchanged pair
+PERSIST_EVERY = 900  # seconds between last_seen writes for an unchanged pair (24h views don't need more)
 PERSIST_BATCH = 200  # rows per transaction - keeps Galera write sets small
 SERVER_WINDOW = 3600
 NAK_WINDOW, NAK_THRESHOLD = 600, 10
@@ -105,7 +106,7 @@ class DhcpInsights:
             for r in (await db.execute(select(DhcpClient))).scalars().all():
                 self.rows[(r.mac, r.ip)] = {"id": r.id, "mac": r.mac, "ip": r.ip, "hostname": r.hostname, "source": r.source,
                                             "source_device_id": r.source_device_id, "first_seen": r.first_seen,
-                                            "last_seen": r.last_seen, "persisted": r.last_seen, "known": r.known,
+                                            "last_seen": r.last_seen, "persisted": r.last_seen, "persisted_host": r.hostname, "known": r.known,
                                             "label": r.label}
                 self.known_macs.add(r.mac)
         if self.rows:
@@ -133,7 +134,7 @@ class DhcpInsights:
         for o in obs:
             row = self.rows.get((o.mac, o.ip))
             if row is None:
-                row = {"id": None, "mac": o.mac, "ip": o.ip, "hostname": o.hostname, "source": o.source,
+                row = {"id": None, "mac": o.mac, "ip": o.ip, "hostname": o.hostname, "persisted_host": o.hostname, "source": o.source,
                        "source_device_id": device_id, "first_seen": now, "last_seen": now, "persisted": 0.0,
                        "known": o.mac in self.known_macs and any(r["known"] for (m, _), r in self.rows.items() if m == o.mac),
                        "label": ""}
@@ -160,7 +161,12 @@ class DhcpInsights:
         await self.analyze()
 
     async def _persist(self, new_rows: list[dict], touched: list[dict], now: float) -> None:
-        """Write new pairs and refreshed last_seen values in small, retried transactions (Galera-safe)."""
+        """New pairs and refreshed last_seen values, through the single DB writer.
+
+        New rows wait for their commit (their ids are needed later). Refreshes are fire and
+        forget and take one UPDATE for all unchanged rows (they share ``now``), plus one per
+        row whose hostname changed - never one statement per row per poll.
+        """
         for i in range(0, len(new_rows), PERSIST_BATCH):
             chunk = new_rows[i:i + PERSIST_BATCH]
 
@@ -169,24 +175,26 @@ class DhcpInsights:
                                    source_device_id=r["source_device_id"], first_seen=r["first_seen"],
                                    last_seen=r["last_seen"], known=r["known"]) for r in chunk]
                 db.add_all(objs)
-                await db.commit()
+                await db.flush()
                 return [o.id for o in objs]
 
-            for r, rid in zip(chunk, await with_retry(_insert), strict=True):
+            for r, rid in zip(chunk, await writer.call(_insert), strict=True):
                 r["id"], r["persisted"] = rid, now
         rows = [r for r in touched if r["id"] is not None]
-        for i in range(0, len(rows), PERSIST_BATCH):
-            chunk = rows[i:i + PERSIST_BATCH]
+        if not rows:
+            return
+        renamed = [(r["id"], r["hostname"]) for r in rows if r.get("persisted_host") != r["hostname"]]
+        ids = [r["id"] for r in rows]
 
-            async def _touch(db, chunk=chunk) -> None:
-                for r in chunk:
-                    await db.execute(update(DhcpClient).where(DhcpClient.id == r["id"]).values(
-                        last_seen=r["last_seen"], hostname=r["hostname"]))
-                await db.commit()
+        async def _touch(db) -> None:
+            for i in range(0, len(ids), PERSIST_BATCH):
+                await db.execute(update(DhcpClient).where(DhcpClient.id.in_(ids[i:i + PERSIST_BATCH])).values(last_seen=now))
+            for rid, host in renamed:
+                await db.execute(update(DhcpClient).where(DhcpClient.id == rid).values(hostname=host))
 
-            await with_retry(_touch)
-            for r in chunk:
-                r["persisted"] = now
+        writer.execute(_touch)
+        for r in rows:
+            r["persisted"], r["persisted_host"] = now, r["hostname"]
 
     # -------------------------------------------------------------- analyze
     async def analyze(self) -> None:

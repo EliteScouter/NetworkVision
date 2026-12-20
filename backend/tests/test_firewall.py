@@ -167,6 +167,9 @@ async def _seed(service, now: float) -> None:
     ]
     service.ingest([_entry(m, ts) for m, ts in lines])
     await service.flush(final=True)
+    from app.services.dbwriter import writer
+
+    await writer.flush()  # rows are committed by the single DB writer
 
 
 @pytest.fixture

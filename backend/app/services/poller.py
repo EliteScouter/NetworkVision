@@ -17,7 +17,7 @@ from ..collectors import registry
 from ..collectors.base import ChildSnapshot, Collector, CollectorError, Snapshot
 from ..collectors.ping import icmp_probe
 from ..config import get_settings
-from ..db import delete_in_chunks, sessionmaker, with_retry
+from ..db import delete_in_chunks, sessionmaker
 from ..models import (
     Alert,
     Device,
@@ -41,12 +41,15 @@ from . import history
 from .alerts import engine
 from .bus import bus
 from .clients import tracker as client_tracker
+from .dbwriter import writer
 from .dhcp import dhcp
 from .keepass import keepass
 from .logs import pipeline
 from .runtime import runtime
 from .state import DeviceState, store
 from .windhcp import windhcp
+
+SEEN_WRITE_EVERY = 600  # seconds
 
 log = logging.getLogger("networkvision.poller")
 
@@ -90,6 +93,7 @@ class Poller:
         self.log_watermark: dict[int, float] = {}
         self._wake: dict[int, asyncio.Event] = {}
         self._facts_hash: dict[int, str] = {}
+        self._seen_written: dict[int, float] = {}  # last_seen value last written per device
         self._kp_versions: dict[int, int] = {}
         self._housekeeping: list[asyncio.Task] = []
         self._dirty = asyncio.Event()
@@ -372,32 +376,37 @@ class Poller:
                                        "channel": r.get("channel"), "utilization": r.get("utilization"),
                                        "interference": r.get("interference"), "clients": r.get("clients"),
                                        "satisfaction": r.get("satisfaction"), "retries_pct": r.get("retries_pct")})
-        updates: list[tuple[int, dict[str, Any], str | None]] = []
+        # Only rows that changed: facts when their hash moves, last_seen when it is >10 min stale in the DB
+        # (it is only used for "last seen" displays after a restart). Was: every device, every minute.
+        updates: list[tuple[int, dict[str, Any], str]] = []
         for st in store.devices.values():
             if self.devices.get(st.id) is None:
                 continue
-            values: dict[str, Any] = {"last_seen": st.last_ok}
+            values: dict[str, Any] = {}
             h = hashlib.md5(json.dumps(st.facts, sort_keys=True, default=str).encode()).hexdigest()
             if h != self._facts_hash.get(st.id):
                 values["facts"] = st.facts
-            updates.append((st.id, values, h))
+            if st.last_ok and st.last_ok - self._seen_written.get(st.id, 0) > SEEN_WRITE_EVERY:
+                values["last_seen"] = st.last_ok
+            if values:
+                updates.append((st.id, values, h))
 
-        async def _write(db: AsyncSession) -> None:
-            if dev_rows:
-                await db.execute(DeviceMetric.__table__.insert(), dev_rows)
-            if if_rows:
-                await db.execute(InterfaceMetric.__table__.insert(), if_rows)
-            if gw_rows:
-                await db.execute(GatewayMetric.__table__.insert(), gw_rows)
-            if radio_rows:
-                await db.execute(RadioMetric.__table__.insert(), radio_rows)
+        writer.insert(DeviceMetric, dev_rows)
+        writer.insert(InterfaceMetric, if_rows)
+        writer.insert(GatewayMetric, gw_rows)
+        writer.insert(RadioMetric, radio_rows)
+        if not updates:
+            return
+
+        async def _update(db: AsyncSession) -> None:
             for dev_id, values, _ in updates:
                 await db.execute(Device.__table__.update().where(Device.id == dev_id).values(**values))
-            await db.commit()
 
-        await with_retry(_write)
-        for dev_id, _, h in updates:  # only remember facts once they are really committed
+        writer.execute(_update)
+        for dev_id, values, h in updates:  # the writer retries transient errors and logs anything it cannot write
             self._facts_hash[dev_id] = h
+            if "last_seen" in values:
+                self._seen_written[dev_id] = values["last_seen"]
 
     async def _rollup_loop(self) -> None:
         await asyncio.sleep(90)

@@ -142,11 +142,17 @@ async def with_retry[T](fn: Callable[[AsyncSession], Awaitable[T]], attempts: in
     raise RuntimeError("unreachable")
 
 
-async def delete_in_chunks(model: type, where: ColumnElement[bool], batch: int = 5000) -> int:
-    """Delete matching rows in small transactions.
+DELETE_BATCH = 2000  # rows per retention DELETE transaction
+DELETE_PAUSE = 1.0  # seconds between them, so the slowest Galera node applies each before the next
+
+
+async def delete_in_chunks(model: type, where: ColumnElement[bool], batch: int = DELETE_BATCH) -> int:
+    """Delete matching rows in small, paced transactions.
 
     One huge DELETE is a single giant Galera write set: it stalls the whole cluster
-    (flow control) or exceeds wsrep_max_ws_size. Small batches replicate smoothly.
+    (flow control) or exceeds wsrep_max_ws_size. Back-to-back chunks do the same more
+    slowly - firewall_events carries seven indexes - so each chunk is followed by a pause.
+    Retention is hourly and in no hurry.
     """
     total = 0
     pk = model.__table__.primary_key.columns.values()[0]
@@ -162,7 +168,7 @@ async def delete_in_chunks(model: type, where: ColumnElement[bool], batch: int =
         total += n
         if n < batch:
             return total
-        await asyncio.sleep(0.05)  # let replication breathe between batches
+        await asyncio.sleep(DELETE_PAUSE)  # let replication (and other apps) breathe between batches
 
 
 async def dispose() -> None:

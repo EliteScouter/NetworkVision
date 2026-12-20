@@ -100,10 +100,14 @@ def test_security_and_dhcp_endpoints(client):
         time.sleep(0.5)
     assert dh["stats"]["total"] > 0, "demo DHCP leases were ingested"
     assert any(i["type"] == "duplicate_hostname" for i in dh["issues"])
-    time.sleep(1.5)  # let the log pipeline flush a batch
-    sec = client.get("/api/security/summary", params={"range": "1h"})
-    assert sec.status_code == 200, sec.text
-    body = sec.json()
+    deadline = time.time() + 20  # log pipeline -> security -> single DB writer (commits every few seconds)
+    while True:
+        sec = client.get("/api/security/summary", params={"range": "1h"})
+        assert sec.status_code == 200, sec.text
+        body = sec.json()
+        if (body["totals"]["block"] > 0 and body["top_sources"]) or time.time() > deadline:
+            break
+        time.sleep(0.5)
     assert body["totals"]["block"] > 0 and body["top_sources"]
     ip = body["top_sources"][0]["ip"]
     assert client.get(f"/api/security/ip/{ip}").status_code == 200

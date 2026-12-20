@@ -17,17 +17,15 @@ import logging
 import time
 from typing import Any
 
-from sqlalchemy import insert
-
 from ..config import get_settings
-from ..db import delete_in_chunks, with_retry
+from ..db import delete_in_chunks
 from ..filterlog import FilterLogEvent, ip_key, is_noise, looks_like_filterlog, parse, rule_label
 from ..models import FirewallEvent, FirewallMinute
+from .dbwriter import writer
 from .state import store
 
 log = logging.getLogger("networkvision.firewall")
 MAX_BUFFER = 200_000
-CHUNK = 1000
 
 
 def _maps() -> tuple[dict[tuple[int | None, str], str], dict[int | None, dict[str, str]]]:
@@ -140,21 +138,11 @@ class FirewallService:
 
     # ----------------------------------------------------------------- flush
     async def flush(self, final: bool = False) -> None:
-        for _ in range(50):  # bounded: a flood must not starve the counters / event loop
-            if not self.buffer:
-                break
-            chunk, self.buffer = self.buffer[:CHUNK], self.buffer[CHUNK:]
-
-            async def _write(db, rows=chunk):
-                await db.execute(insert(FirewallEvent), rows)
-                await db.commit()
-
-            try:
-                await with_retry(_write)
-                self.stats["stored"] += len(chunk)
-            except Exception:  # noqa: BLE001 - keep going, drop this chunk
-                self.stats["dropped"] += len(chunk)
-                log.exception("Failed to store %d firewall events", len(chunk))
+        """Hand buffered rows and finished per-minute counters to the single DB writer."""
+        if self.buffer:
+            rows, self.buffer = self.buffer, []
+            writer.insert(FirewallEvent, rows)
+            self.stats["stored"] += len(rows)
         current = int(time.time() // 60) * 60
         done = [k for k in self.counts if final or k[0] < current]
         if not done:
@@ -163,15 +151,7 @@ class FirewallService:
                  "events": self.counts[k][0], "skipped": self.counts[k][1]} for k in done]
         for k in done:
             self.counts.pop(k, None)
-
-        async def _counts(db):
-            await db.execute(insert(FirewallMinute), rows)
-            await db.commit()
-
-        try:
-            await with_retry(_counts)
-        except Exception:  # noqa: BLE001
-            log.exception("Failed to store firewall counters")
+        writer.insert(FirewallMinute, rows)
 
     async def run(self) -> None:
         last_retention = time.monotonic() - 3300  # first cleanup ~5 min after start

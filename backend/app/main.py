@@ -28,6 +28,7 @@ from .security import auth_configured, require_user
 from .services import notifier, syslog
 from .services.account import account
 from .services.bus import bus
+from .services.dbwriter import writer
 from .services.dhcp import dhcp
 from .services.firewall import firewall
 from .services.geoip import geoip
@@ -71,6 +72,7 @@ async def lifespan(_: FastAPI):
 
         await seed_demo()
     await dhcp.load()
+    writer_task = asyncio.create_task(writer.run(), name="db-writer")  # the one committer for high-rate data
     log_task = asyncio.create_task(pipeline.run(), name="log-pipeline")
     side_tasks = [asyncio.create_task(security.run(), name="security"),
                   asyncio.create_task(geoip.maintain(), name="geoip"),
@@ -100,6 +102,11 @@ async def lifespan(_: FastAPI):
         log_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await log_task
+        writer_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await writer_task
+        with contextlib.suppress(Exception):
+            await writer.flush()  # whatever the services handed over on their way out
         await dispose()
 
 

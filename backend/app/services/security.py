@@ -21,21 +21,18 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import insert
-
 from ..config import get_settings
-from ..db import with_retry
 from ..models import SecurityEvent
 from ..security_parsers import AuthEvent, FwEvent, IdsEvent, is_internal, parse_auth, parse_filterlog, parse_ids, service_name
 from .alerts import engine as alerts
 from .bus import bus
+from .dbwriter import writer
 from .geoip import country
 from .state import store
 
 log = logging.getLogger("networkvision.security")
 MAX_TRACKED_SOURCES = 50_000
 REALERT_SECONDS = 30  # throttle repeated raise_event calls for the same source
-FLUSH_BATCH = 500  # rows per INSERT transaction (Galera write-set size)
 
 
 @dataclass
@@ -277,13 +274,7 @@ class SecurityEngine:
         rows = [{"ts": k[0], "category": k[1], "src_ip": k[2][:64], "dst_ip": (k[3] or "")[:64], "dst_port": k[4],
                  "proto": k[5][:12], "iface": k[6][:32], "service": k[7][:64], "username": k[8], "device_id": k[9],
                  "severity": k[10], "count": v[0], "detail": v[1]} for k, v in agg.items()]
-        # One small, retried transaction per chunk: a long backlog never becomes one huge Galera write set.
-        for i in range(0, len(rows), FLUSH_BATCH):
-            async def _write(db, chunk=rows[i : i + FLUSH_BATCH]) -> None:
-                await db.execute(insert(SecurityEvent), chunk)
-                await db.commit()
-
-            await with_retry(_write)
+        writer.insert(SecurityEvent, rows)  # the single DB writer batches and commits it
 
     async def _wan_spike_tick(self) -> None:
         s = get_settings()

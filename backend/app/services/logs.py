@@ -13,11 +13,9 @@ import time
 from collections import OrderedDict, deque
 from typing import Any
 
-from sqlalchemy import insert
-
-from ..db import with_retry
 from ..models import LogEntry
 from .bus import bus
+from .dbwriter import writer
 
 log = logging.getLogger("networkvision.logs")
 SEV_NAMES = ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"]
@@ -80,16 +78,7 @@ class LogPipeline:
                     break
             self.rate.append((time.time(), len(batch)))
             keep = firewall.ingest(batch)  # filterlog -> firewall_events (optionally not duplicated in logs)
-
-            async def _write(db, rows=keep):
-                if rows:
-                    await db.execute(insert(LogEntry), rows)
-                    await db.commit()
-
-            try:
-                await with_retry(_write)
-            except Exception:  # noqa: BLE001 - never let the pipeline die
-                log.exception("Failed to persist %d log lines", len(batch))
+            writer.insert(LogEntry, keep)  # committed with everything else by the single DB writer
             bus.publish({"type": "logs", "items": batch[-300:]})
             try:  # security + DHCP analysis of the same lines
                 await security.ingest_batch(batch)
